@@ -47,7 +47,7 @@ export function resolveWorkspaceShellWindowChromeClass({
   // On Windows desktop, native DWM handles window corners (sync_window_corners),
   // so the inner frame should sit flush edge-to-edge with no outer border/inset gap.
   if (isWindowsDesktop) {
-    return "rounded-none border-0";
+    return "rounded-none !border-0 border-transparent";
   }
   if (supportsNativeRoundedCorners === null) {
     return "rounded-md border border-border";

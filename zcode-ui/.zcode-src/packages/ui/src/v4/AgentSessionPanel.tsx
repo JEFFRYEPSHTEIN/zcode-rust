@@ -318,36 +318,7 @@ function Controls({
                 : error}
         </p>
       )}
-      <div className="flex flex-wrap items-center gap-1">
-        {(canPlan || phases.length > 0) && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-expanded={panel === "plan"}
-            onClick={() => setPanel(panel === "plan" ? null : "plan")}
-          >
-            <ListChecks />
-            {state.pendingPlan ? t("План принят", "Plan ready") : t("Этапы", "Phases")}
-            {phaseLabel}
-          </Button>
-        )}
-        {canRestore && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-expanded={panel === "restore"}
-            onClick={() => {
-              setRestore(null);
-              setPanel(panel === "restore" ? null : "restore");
-            }}
-          >
-            <RotateCcw />
-            {t("Откатить", "Restore")}
-          </Button>
-        )}
-      </div>
+
     </section>
   );
 }
