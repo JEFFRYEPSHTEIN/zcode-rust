@@ -1205,11 +1205,21 @@ impl LlmClient {
                                 })
                             })
                             .collect();
-                        json!({
+                        let mut msg_obj = json!({
                             "role": "assistant",
                             "content": if m.content.is_empty() { Value::Null } else { Value::String(m.content.clone()) },
                             "tool_calls": calls,
-                        })
+                        });
+                        // DeepSeek Reasoner and similar thinking gateways reject assistant tool_calls
+                        // messages that omit `reasoning_content` (HTTP 400) after a mid-chat model switch.
+                        let model_lc = model.to_ascii_lowercase();
+                        if model_lc.contains("deepseek")
+                            || model_lc.contains("reasoner")
+                            || model_lc.contains("thinking")
+                        {
+                            msg_obj["reasoning_content"] = Value::String(String::new());
+                        }
+                        msg_obj
                     }
                 }
                 ChatRole::Tool => json!({

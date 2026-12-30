@@ -315,7 +315,7 @@ impl AgentRuntime {
         run: &Run,
         p: &mut Progress,
         c: &Continuation,
-        reason: Option<&'static str>,
+        reason: Option<&str>,
         tool: Option<(String, String, String)>,
     ) -> Result<(), String> {
         self.save_step_tools(run, p, c, reason, tool.into_iter().collect())
@@ -327,13 +327,14 @@ impl AgentRuntime {
         run: &Run,
         p: &mut Progress,
         c: &Continuation,
-        reason: Option<&'static str>,
+        reason: Option<&str>,
         tools: Vec<(String, String, String)>,
     ) -> Result<(), String> {
         let store = self.store.clone();
         let (rid, tid) = (run.id, run.task_id);
         let mut next = p.clone();
         next.continuation = serde_json::to_value(c).map_err(|e| e.to_string())?;
+        let reason_for_store = reason.map(str::to_owned);
         let (rev, phases) = tokio::task::spawn_blocking(move || {
             let mut store = store.lock().map_err(|_| "Store lock")?;
             store
@@ -369,7 +370,7 @@ impl AgentRuntime {
                     for (name, id, text) in tools {
                         w.append_tool_message(tid, name, id, text)?;
                     }
-                    if let Some(why) = reason {
+                    if let Some(why) = reason_for_store.as_deref() {
                         w.suspend(rid, why)?;
                     }
                     Ok(result)

@@ -1176,8 +1176,10 @@ impl AgentRuntime {
                             .unwrap_or_default();
                         let mut tried = std::collections::HashSet::new();
                         let mut provider_failed_kind = None;
+                        let mut client_request_error: Option<String> = None;
+                        let total_keys = candidates.len();
 
-                        for (slot_id, api_key) in candidates {
+                        for (slot_idx, (slot_id, api_key)) in candidates.into_iter().enumerate() {
                             if cancel.is_cancelled() {
                                 return Ok(());
                             }
@@ -1200,115 +1202,180 @@ impl AgentRuntime {
                                 continue;
                             };
                             attempt_provider.api_key = api_key;
-                            let tx = self.events_tx.clone();
-                            let run_id = run.id;
-                            let task_id = run.task_id;
-                            let started = Instant::now();
-                            let mut text_bytes = 0;
-                            let mut reasoning_bytes = 0;
-                            let request = self.llm.stream_chat(
-                                &attempt_provider,
-                                model,
-                                &chat,
-                                &tools,
-                                effort,
-                                |delta| match delta {
-                                    LlmDelta::Text(s) => {
-                                        text_bytes += s.len();
-                                        let _ = tx.send(StreamEvent::TextDelta {
-                                            run_id,
-                                            task_id,
-                                            delta: s,
-                                        });
-                                    }
-                                    LlmDelta::Reasoning(s) => {
-                                        reasoning_bytes += s.len();
-                                        let _ = tx.send(StreamEvent::ReasoningDelta {
-                                            run_id,
-                                            task_id,
-                                            delta: s,
-                                        });
-                                    }
-                                    LlmDelta::ToolCallStart { .. } | LlmDelta::Usage(_) => {}
-                                },
-                            );
-                            let response = tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => return Ok(()),
-                                result = request => result,
-                            };
-                            match response {
-                                Ok(r) => {
-                                    if let Some(sid) = slot_id
-                                        && let Ok(mut pg) = self.providers.lock()
-                                    {
-                                        pg.record_slot_result(
-                                            &provider.id,
-                                            &sid,
-                                            true,
-                                            200,
-                                            started.elapsed().as_millis() as u64,
-                                        );
-                                    }
-                                    self.router.record_success(&provider.id, model);
-                                    used_provider_name = provider.name.clone();
-                                    used_model = model.clone();
-                                    turn_resp = Some(r);
-                                    break;
+
+                            // Retry transient RPM 429 / 502 / 503 / 504 with short backoff on the same key
+                            // before cooling it down or rotating away.
+                            let mut transient_retry = 0u8;
+                            let mut slot_done = false;
+                            while !slot_done {
+                                if cancel.is_cancelled() {
+                                    return Ok(());
                                 }
-                                Err(err) => {
-                                    if text_bytes + reasoning_bytes > 0 {
-                                        self.emit(StreamEvent::AttemptReset {
-                                            run_id,
-                                            task_id,
-                                            text_bytes,
-                                            reasoning_bytes,
-                                        });
-                                    }
-                                    let status = match &err {
-                                        zcode_llm::LlmError::Http(e) if e.is_timeout() => 408,
-                                        zcode_llm::LlmError::ApiStatus { status, .. } => *status,
-                                        _ => 0,
-                                    };
-                                    let msg = err.to_string();
-                                    if continuous::is_context_overflow_error(status, &msg) {
-                                        saw_overflow = true;
-                                        last_err = Some("Превышен контекст модели — автосжатие".into());
+                                let tx = self.events_tx.clone();
+                                let run_id = run.id;
+                                let task_id = run.task_id;
+                                let started = Instant::now();
+                                let mut text_bytes = 0;
+                                let mut reasoning_bytes = 0;
+                                let request = self.llm.stream_chat(
+                                    &attempt_provider,
+                                    model,
+                                    &chat,
+                                    &tools,
+                                    effort,
+                                    |delta| match delta {
+                                        LlmDelta::Text(s) => {
+                                            text_bytes += s.len();
+                                            let _ = tx.send(StreamEvent::TextDelta {
+                                                run_id,
+                                                task_id,
+                                                delta: s,
+                                            });
+                                        }
+                                        LlmDelta::Reasoning(s) => {
+                                            reasoning_bytes += s.len();
+                                            let _ = tx.send(StreamEvent::ReasoningDelta {
+                                                run_id,
+                                                task_id,
+                                                delta: s,
+                                            });
+                                        }
+                                        LlmDelta::ToolCallStart { .. } | LlmDelta::Usage(_) => {}
+                                    },
+                                );
+                                let response = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Ok(()),
+                                    result = request => result,
+                                };
+                                match response {
+                                    Ok(r) => {
+                                        if let Some(sid) = slot_id.as_ref()
+                                            && let Ok(mut pg) = self.providers.lock()
+                                        {
+                                            pg.record_slot_result(
+                                                &provider.id,
+                                                sid,
+                                                true,
+                                                200,
+                                                started.elapsed().as_millis() as u64,
+                                            );
+                                        }
+                                        self.router.record_success(&provider.id, model);
+                                        used_provider_name = provider.name.clone();
+                                        used_model = model.clone();
+                                        turn_resp = Some(r);
                                         break;
                                     }
-                                    if let Some(sid) = slot_id
-                                        && let Ok(mut pg) = self.providers.lock()
-                                    {
-                                        pg.record_slot_result(
-                                            &provider.id,
-                                            &sid,
-                                            false,
-                                            status,
-                                            started.elapsed().as_millis() as u64,
-                                        );
-                                        if status == 429 || status == 408 {
-                                            let secs = match &err {
+                                    Err(err) => {
+                                        if text_bytes + reasoning_bytes > 0 {
+                                            self.emit(StreamEvent::AttemptReset {
+                                                run_id,
+                                                task_id,
+                                                text_bytes,
+                                                reasoning_bytes,
+                                            });
+                                        }
+                                        let status = match &err {
+                                            zcode_llm::LlmError::Http(e) if e.is_timeout() => 408,
+                                            zcode_llm::LlmError::ApiStatus { status, .. } => *status,
+                                            _ => 0,
+                                        };
+                                        let msg = err.to_string();
+                                        let short_msg: String = msg.chars().take(280).collect();
+                                        if continuous::is_context_overflow_error(status, &msg) {
+                                            saw_overflow = true;
+                                            last_err = Some("Превышен контекст модели — автосжатие".into());
+                                            break;
+                                        }
+
+                                        // HTTP 400 / 422 are request/payload format errors (e.g. tool_call_id or
+                                        // reasoning_content mismatch), NOT bad or exhausted API keys.
+                                        if matches!(status, 400 | 422) {
+                                            let detail = format!("HTTP {status}: {short_msg}");
+                                            client_request_error = Some(detail.clone());
+                                            last_err = Some(detail);
+                                            break;
+                                        }
+
+                                        let msg_lc = msg.to_ascii_lowercase();
+                                        let is_quota_exhausted = msg_lc.contains("insufficient_quota")
+                                            || msg_lc.contains("insufficient_balance")
+                                            || msg_lc.contains("quota exceeded")
+                                            || msg_lc.contains("billing");
+                                        let is_transient_rpm_or_gateway = (status == 429 && !is_quota_exhausted)
+                                            || matches!(status, 502 | 503 | 504);
+
+                                        let is_last_key_slot = slot_idx + 1 >= total_keys;
+                                        if is_transient_rpm_or_gateway
+                                            && is_last_key_slot
+                                            && transient_retry < 2
+                                        {
+                                            let delay_secs = match &err {
                                                 zcode_llm::LlmError::ApiStatus {
                                                     retry_after: Some(secs),
                                                     ..
-                                                } => *secs,
-                                                _ => 45,
+                                                } if *secs <= 8 => (*secs).max(1),
+                                                _ => 2u64 << transient_retry, // 2s -> 4s
                                             };
-                                            pg.cool_down(&provider.id, &attempt_provider.api_key, secs);
+                                            transient_retry += 1;
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => return Ok(()),
+                                                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                                            }
+                                            continue;
+                                        }
+
+                                        if let Some(sid) = slot_id.as_ref()
+                                            && let Ok(mut pg) = self.providers.lock()
+                                        {
+                                            pg.record_slot_result(
+                                                &provider.id,
+                                                sid,
+                                                false,
+                                                status,
+                                                started.elapsed().as_millis() as u64,
+                                            );
+                                            if status == 429 || status == 408 {
+                                                let secs = match &err {
+                                                    zcode_llm::LlmError::ApiStatus {
+                                                        retry_after: Some(secs),
+                                                        ..
+                                                    } => *secs,
+                                                    _ => 45,
+                                                };
+                                                pg.cool_down(&provider.id, &attempt_provider.api_key, secs);
+                                            }
+                                        }
+                                        let kind = ProviderRouter::classify_http_status(status, &msg);
+                                        provider_failed_kind = Some(kind);
+                                        last_err = Some(if status > 0 {
+                                            format!("HTTP {status}: {short_msg}")
+                                        } else {
+                                            short_msg
+                                        });
+                                        slot_done = true;
+                                        if !ProviderRouter::is_retryable(kind) {
+                                            break;
                                         }
                                     }
-                                    let kind = ProviderRouter::classify_http_status(status, &msg);
-                                    provider_failed_kind = Some(kind);
-                                    last_err = Some(format!("Ошибка провайдера ({status})"));
-                                    if ProviderRouter::is_retryable(kind) {
-                                        continue;
-                                    }
-                                    break;
                                 }
+                            }
+                            if turn_resp.is_some()
+                                || saw_overflow
+                                || client_request_error.is_some()
+                                || provider_failed_kind
+                                    .is_some_and(|k| !ProviderRouter::is_retryable(k))
+                            {
+                                break;
                             }
                         }
 
                         if turn_resp.is_some() || saw_overflow {
+                            break;
+                        }
+                        if client_request_error.is_some() {
                             break;
                         }
 
@@ -1354,8 +1421,9 @@ impl AgentRuntime {
                 let mut resp = match turn_resp {
                     Some(r) => r,
                     None => {
+                        let detail = last_err.as_deref().unwrap_or("exhausted");
                         return self
-                            .save_step(run, &mut progress, &c, Some("exhausted"), None)
+                            .save_step(run, &mut progress, &c, Some(detail), None)
                             .await;
                     }
                 };
@@ -1878,23 +1946,43 @@ impl AgentRuntime {
                         } else {
                             Ok(())
                         };
-                        if checkpoint.is_err() {
-                            progress.in_flight = false;
-                            self.emit(StreamEvent::ToolResult {
-                                run_id: run.id,
-                                task_id: run.task_id,
-                                tool: tc.name.clone(),
-                                call_id: tc.id.clone(),
-                                ok: false,
-                                preview: "Не удалось создать снимок".into(),
-                            });
-                            return self
-                                .save_step(run, &mut progress, &c, Some("checkpoint"), None)
-                                .await;
+                        let mut checkpoint_tool_err: Option<ToolExecution> = None;
+                        if let Err(ref cp_err) = checkpoint {
+                            let is_path_error = cp_err.contains("Outside workspace")
+                                || cp_err.contains("Protected checkpoint path")
+                                || cp_err.contains("Invalid checkpoint path")
+                                || cp_err.contains("Empty checkpoint path")
+                                || cp_err.contains("Unsupported snapshot file")
+                                || cp_err.contains("Checkpoint cannot follow links")
+                                || cp_err.contains("escapes workspace");
+                            if is_path_error {
+                                changed = None;
+                                checkpoint_tool_err = Some(ToolExecution {
+                                    ok: false,
+                                    output: format!(
+                                        "Cannot modify file before snapshot: {cp_err}"
+                                    ),
+                                });
+                            } else {
+                                progress.in_flight = false;
+                                self.emit(StreamEvent::ToolResult {
+                                    run_id: run.id,
+                                    task_id: run.task_id,
+                                    tool: tc.name.clone(),
+                                    call_id: tc.id.clone(),
+                                    ok: false,
+                                    preview: format!("Не удалось создать снимок: {cp_err}"),
+                                });
+                                return self
+                                    .save_step(run, &mut progress, &c, Some("checkpoint"), None)
+                                    .await;
+                            }
                         }
 
                         // 4. Route MCP / Subagents / Local Built-in tools
-                        if tc.name.starts_with("mcp__") {
+                        if let Some(err_exec) = checkpoint_tool_err {
+                            err_exec
+                        } else if tc.name.starts_with("mcp__") {
                             match self.mcp.call_tool(&tc.name, parsed_args.clone()).await {
                                 Ok(res) => {
                                     let text = res

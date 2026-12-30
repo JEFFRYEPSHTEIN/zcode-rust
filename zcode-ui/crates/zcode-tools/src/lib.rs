@@ -586,6 +586,63 @@ fn tool_grep_search(ctx: &ToolContext, args: &Value) -> ToolExecution {
     })
 }
 
+/// Decode raw command stdout/stderr bytes: prefers valid UTF-8 and falls back
+/// to IBM866 (CP866, Russian Windows OEM codepage) so native cmd/dir/findstr
+/// messages like "Файл не найден" / "Отказано в доступе" never turn into mojibake.
+fn decode_command_output(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        const CP866_HIGH: [char; 128] = [
+            'А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П',
+            'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ъ', 'Ы', 'Ь', 'Э', 'Ю', 'Я',
+            'а', 'б', 'в', 'г', 'д', 'е', 'ж', 'з', 'и', 'й', 'к', 'л', 'м', 'н', 'о', 'п',
+            '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+            '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+            '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+            'р', 'с', 'т', 'у', 'ф', 'х', 'ц', 'ч', 'ш', 'щ', 'ъ', 'ы', 'ь', 'э', 'ю', 'я',
+            'Ё', 'ё', 'Є', 'є', 'Ї', 'ї', 'Ў', 'ў', '°', '∙', '·', '√', '№', '¤', '■', '\u{00A0}',
+        ];
+        let mut out = String::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                out.push(b as char);
+                i += 1;
+            } else {
+                // Preserve valid UTF-8 sequences when mixed with CP866 bytes in the same stream
+                let rem = &bytes[i..];
+                let seq_len = if b & 0xE0 == 0xC0 {
+                    2
+                } else if b & 0xF0 == 0xE0 {
+                    3
+                } else if b & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    0
+                };
+                if seq_len > 0 && rem.len() >= seq_len {
+                    if let Ok(ch_str) = std::str::from_utf8(&rem[..seq_len]) {
+                        out.push_str(ch_str);
+                        i += seq_len;
+                        continue;
+                    }
+                }
+                out.push(CP866_HIGH[(b - 0x80) as usize]);
+                i += 1;
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 async fn tool_run_command(ctx: &ToolContext, args: &Value) -> ToolExecution {
     run_command_with_stderr(ctx,args,&mut None).await
 }
@@ -604,17 +661,29 @@ pub async fn run_command_with_stderr(ctx: &ToolContext, args: &Value, captured:&
         .unwrap_or(30)
         .clamp(1, 120);
 
-    let mut cmd = if cfg!(windows) {
-        let mut c = crate::background_command("cmd");
-        let utf8_cmd = format!("chcp 65001>nul & {command}");
-        c.args(["/C", &utf8_cmd]);
-        c
-    } else {
-        let mut c = crate::background_command("sh");
-        c.args(["-c", command]);
-        c
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let mut c = crate::background_command("cmd.exe");
+            let utf8_cmd = format!("chcp 65001>nul & {command}");
+            // Use raw_arg with `/d /s /c "..."` so Rust's MSVCRT arg escaping never turns
+            // inner double quotes into `\"` (which breaks `powershell -Command "..."` and `$_`).
+            c.raw_arg("/d")
+                .raw_arg("/s")
+                .raw_arg("/c")
+                .raw_arg(format!("\"{utf8_cmd}\""));
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = crate::background_command("sh");
+            c.args(["-c", command]);
+            c
+        }
     };
     cmd.current_dir(&ctx.workspace_root)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -627,8 +696,8 @@ pub async fn run_command_with_stderr(ctx: &ToolContext, args: &Value, captured:&
 
     let code = output.status.code().unwrap_or(-1);
     let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = decode_command_output(&output.stdout);
+    let stderr = decode_command_output(&output.stderr);
     combined.push_str(&format!("exit_code: {code}\n"));
     if !stdout.is_empty() {
         combined.push_str("stdout:\n");

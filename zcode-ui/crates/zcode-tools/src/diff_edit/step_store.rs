@@ -202,11 +202,48 @@ impl StepStore {
         )
     }
     fn relative(&self, raw: &Path) -> Result<PathBuf> {
-        let raw = Path::new(raw.to_str().ok_or("Non-UTF8 checkpoint path")?.trim());
-        let path = if raw.is_absolute() {
-            raw.strip_prefix(&self.workspace)
+        let raw_str = raw.to_str().ok_or("Non-UTF8 checkpoint path")?.trim();
+        let raw = Path::new(raw_str);
+        let owned_rel: PathBuf;
+        let path: &Path = if raw.is_absolute() {
+            if let Ok(stripped) = raw
+                .strip_prefix(&self.workspace)
                 .or_else(|_| raw.strip_prefix(&self.root))
-                .map_err(|_| "Outside workspace")?
+            {
+                stripped
+            } else {
+                // On Windows, `canonicalize()` produces `\\?\` verbatim prefixes and drive letters
+                // may differ in case or slash style (`/` vs `\`). Normalize before rejecting.
+                let norm = |p: &Path| -> String {
+                    let s = p.to_string_lossy().replace('/', "\\");
+                    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+                    s.trim_end_matches('\\').to_owned()
+                };
+                let raw_n = norm(raw);
+                let ws_n = norm(&self.workspace);
+                let root_n = norm(&self.root);
+                let strip_ci = |full: &str, base: &str| -> Option<PathBuf> {
+                    if cfg!(windows) {
+                        let f_lc = full.to_ascii_lowercase();
+                        let b_lc = base.to_ascii_lowercase();
+                        if f_lc == b_lc {
+                            return Some(PathBuf::new());
+                        }
+                        if f_lc.starts_with(&b_lc)
+                            && full.as_bytes().get(base.len()) == Some(&b'\\')
+                        {
+                            return Some(PathBuf::from(&full[base.len() + 1..]));
+                        }
+                        None
+                    } else {
+                        Path::new(full).strip_prefix(base).ok().map(PathBuf::from)
+                    }
+                };
+                owned_rel = strip_ci(&raw_n, &ws_n)
+                    .or_else(|| strip_ci(&raw_n, &root_n))
+                    .ok_or("Outside workspace")?;
+                &owned_rel
+            }
         } else {
             raw
         };
