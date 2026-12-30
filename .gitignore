@@ -1,0 +1,29 @@
+# Build artifacts & dependencies
+target/
+**/target/
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.turbo/
+*.exe
+*.pdb
+*.zip
+*.tar.gz
+
+# Local runtime state, profiles, cookies, OAuth vaults & logs (NEVER commit)
+.state/
+**/.state/
+planet-webview2/
+planet-profile/
+ZCode.exe.WebView2/
+oauth_tokens.*
+*.log
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

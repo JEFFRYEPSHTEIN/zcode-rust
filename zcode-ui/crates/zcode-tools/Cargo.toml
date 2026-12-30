@@ -1,0 +1,19 @@
+[package]
+name = "zcode-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+zcode-browser = { path = "../zcode-browser" }
+zcode-core = { path = "../zcode-core" }
+zcode-llm = { path = "../zcode-llm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"

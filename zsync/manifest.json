@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "ZCode Planet Sync",
+  "version": "1.0.0",
+  "description": "One-click local sync of Chrome cookies and bookmarks into ZCode Planet Mode (127.0.0.1 only).",
+  "permissions": [
+    "cookies",
+    "bookmarks",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1:41740/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Sync to ZCode"
+  }
+}

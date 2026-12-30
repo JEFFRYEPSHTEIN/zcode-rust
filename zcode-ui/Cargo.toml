@@ -1,0 +1,65 @@
+[package]
+name = "zcode-ui"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+members = [
+    "crates/zcode-core",
+    "crates/zcode-llm",
+    "crates/zcode-browser",
+    "crates/zcode-tools",
+    "crates/zcode-runtime",
+    "crates/zcode-desktop",
+]
+default-members = [
+    ".",
+    "crates/zcode-core",
+    "crates/zcode-llm",
+    "crates/zcode-browser",
+    "crates/zcode-tools",
+    "crates/zcode-runtime",
+]
+
+[features]
+default = ["http-compression"]
+http-compression = ["tower-http/compression-gzip", "tower-http/compression-br"]
+
+[dependencies]
+zcode-browser = { path = "crates/zcode-browser" }
+zcode-core = { path = "crates/zcode-core" }
+zcode-llm = { path = "crates/zcode-llm" }
+zcode-runtime = { path = "crates/zcode-runtime" }
+zcode-tools = { path = "crates/zcode-tools" }
+axum = { version = "0.8.7", default-features = false, features = ["http1", "tokio", "form", "query", "json", "ws"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["fs"] }
+regex = "1"
+base64 = "0.22"
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+tokio-tungstenite = "0.29"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+panic = "unwind"

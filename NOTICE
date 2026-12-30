@@ -1,0 +1,13 @@
+ZCode Rust (ZCode Desktop, Rust Host & ZCode Planet Sync)
+Copyright (c) 2026 ZCode Rust Contributors
+
+This product is dual-licensed under the Apache License, Version 2.0 (LICENSE)
+and the MIT License (LICENSE-MIT). You may choose either license for your use.
+
+Third-Party Open-Source Components:
+- Frontend and npm package notices are preserved in full in:
+  zcode-ui/.zcode-src/THIRD-PARTY-NOTICES.md
+- Rust crate dependencies and their exact versions are locked in:
+  zcode-ui/Cargo.lock
+  (major crates include tokio, axum, reqwest, ring, tao, wry, serde, windows-rs;
+  each retains its respective open-source license, primarily MIT / Apache-2.0).

@@ -1,0 +1,21 @@
+[package]
+name = "zcode-llm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+httpdate = "1"
+zcode-core = { path = "../zcode-core" }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
