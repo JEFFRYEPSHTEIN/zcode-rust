@@ -200,6 +200,29 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["expression"]
             }),
         },
+        ToolDefinition {
+            name: "browser_batch".into(),
+            description: "Execute a sequence of 1–16 browser actions in one round-trip (sequential, stops on first error; cannot be nested). Supported action names: browser_navigate, browser_click, browser_type, browser_eval, browser_snapshot, browser_screenshot, browser_wait ({ms: 50..5000}).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "input": { "type": "object" }
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                },
+                "required": ["actions"]
+            }),
+        },
     ]
 }
 
@@ -329,6 +352,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, raw_args: &str) -> Tool
         "browser_click" => tool_browser_click(ctx, &args).await,
         "browser_type" => tool_browser_type(ctx, &args).await,
         "browser_eval" => tool_browser_eval(ctx, &args).await,
+        "browser_batch" => tool_browser_batch(ctx, &args).await,
         _ => ToolExecution::err(format!("Unknown tool: {name}")),
     }
 }
@@ -792,6 +816,67 @@ async fn tool_browser_eval(ctx: &ToolContext, args: &Value) -> ToolExecution {
         Ok(v) => ToolExecution::ok(v.to_string()),
         Err(e) => ToolExecution::err(e.to_string()),
     }
+}
+
+async fn tool_browser_batch(ctx: &ToolContext, args: &Value) -> ToolExecution {
+    let Some(actions) = args.get("actions").and_then(Value::as_array) else {
+        return ToolExecution::err("Missing 'actions' array");
+    };
+    if actions.is_empty() || actions.len() > 16 {
+        return ToolExecution::err("'actions' must contain between 1 and 16 items");
+    }
+    let mut results = Vec::with_capacity(actions.len());
+    for (idx, item) in actions.iter().enumerate() {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            return ToolExecution::err(format!("Action #{idx} is missing 'name'"));
+        };
+        if name == "browser_batch" {
+            return ToolExecution::err("Nested 'browser_batch' is not allowed");
+        }
+        let input = item.get("input").cloned().unwrap_or_else(|| json!({}));
+        let exec = match name {
+            "browser_navigate" => tool_browser_navigate(ctx, &input).await,
+            "browser_snapshot" => tool_browser_snapshot(ctx).await,
+            "browser_screenshot" => tool_browser_screenshot(ctx).await,
+            "browser_click" => tool_browser_click(ctx, &input).await,
+            "browser_type" => tool_browser_type(ctx, &input).await,
+            "browser_eval" => tool_browser_eval(ctx, &input).await,
+            "browser_wait" => {
+                let ms = input
+                    .get("ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(250)
+                    .clamp(50, 5000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                ToolExecution::ok(format!("Waited {ms}ms"))
+            }
+            other => ToolExecution::err(format!("Unsupported browser_batch action: {other}")),
+        };
+        let step_ok = exec.ok;
+        results.push(json!({
+            "index": idx,
+            "name": name,
+            "ok": step_ok,
+            "output": exec.output,
+        }));
+        if !step_ok {
+            return ToolExecution {
+                ok: false,
+                output: serde_json::to_string_pretty(&json!({
+                    "stopped_at": idx,
+                    "results": results,
+                }))
+                .unwrap_or_default(),
+            };
+        }
+    }
+    ToolExecution::ok(
+        serde_json::to_string_pretty(&json!({
+            "completed": results.len(),
+            "results": results,
+        }))
+        .unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

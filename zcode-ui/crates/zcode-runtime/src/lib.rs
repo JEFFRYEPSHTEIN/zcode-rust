@@ -1010,9 +1010,52 @@ impl AgentRuntime {
 
         let mut sys_prompt =
             system_prompt::build_agent_system_prompt(&self.state_dir, &workspace_root, mode);
+        let session_ctx = system_prompt::build_session_context(&workspace_root).await;
+        if !session_ctx.is_empty() {
+            sys_prompt.push_str("\n\n");
+            sys_prompt.push_str(&session_ctx);
+        }
         if !extra_ctx.is_empty() {
             sys_prompt.push_str("\n\n");
             sys_prompt.push_str(&extra_ctx);
+        }
+
+        // Deferred MCP tool loading (`tool_search`): when >8 MCP tools are connected,
+        // keep only their names in the prompt and load full JSONSchemas on demand to save 10–25K tokens/turn.
+        const DEFERRED_MCP_THRESHOLD: usize = 8;
+        let mut all_mcp_defs: Vec<ToolDefinition> = if mode != Mode::Question {
+            self.mcp
+                .list_tools()
+                .await
+                .into_iter()
+                .filter(|mt| mt.name != completion::NAME)
+                .map(|mt| ToolDefinition {
+                    name: mt.name,
+                    description: mt
+                        .description
+                        .unwrap_or_else(|| format!("MCP tool from {}", mt.server_name)),
+                    parameters: mt.input_schema,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let use_deferred_mcp = all_mcp_defs.len() > DEFERRED_MCP_THRESHOLD;
+        let mut deferred_mcp_map: std::collections::HashMap<String, ToolDefinition> =
+            std::collections::HashMap::new();
+        let mut loaded_mcp_tools: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if use_deferred_mcp {
+            let names: Vec<&str> = all_mcp_defs.iter().map(|t| t.name.as_str()).collect();
+            sys_prompt.push_str("\n\n<deferred_mcp_tools>\n");
+            sys_prompt.push_str(
+                "Call `tool_search` (e.g. `select:tool_a,tool_b` or keywords) to load full schemas before calling any of these MCP tools:\n",
+            );
+            sys_prompt.push_str(&names.join(", "));
+            sys_prompt.push_str("\n</deferred_mcp_tools>");
+            for def in all_mcp_defs.drain(..) {
+                deferred_mcp_map.insert(def.name.clone(), def);
+            }
         }
 
         sys_prompt.push_str("\n\n");
@@ -1045,21 +1088,25 @@ impl AgentRuntime {
         };
         if mode != Mode::Question {
             tools.push(completion::definition());
-            for mt in self.mcp.list_tools().await {
-                if mt.name == completion::NAME {
-                    continue;
-                }
+            if use_deferred_mcp {
                 tools.push(ToolDefinition {
-                    name: mt.name,
-                    description: mt
-                        .description
-                        .unwrap_or_else(|| format!("MCP tool from {}", mt.server_name)),
-                    parameters: mt.input_schema,
+                    name: "tool_search".into(),
+                    description: "Load full JSONSchema definitions for deferred MCP tools listed in `<deferred_mcp_tools>`. Use `select:tool1,tool2` for exact names or keywords to search; batch all needed tools in one call.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Either `select:name1,name2` or space-separated keywords" },
+                            "max_results": { "type": "integer", "minimum": 1, "maximum": 16, "default": 6 }
+                        },
+                        "required": ["query"]
+                    }),
                 });
+            } else {
+                tools.extend(all_mcp_defs);
             }
             tools.push(ToolDefinition {
                 name: "invoke_subagents".into(),
-                description: "Launch one or more subagents in parallel (profiles: 'general-purpose' or 'Explore').".into(),
+                description: "Launch parallel subagents (profiles: 'general-purpose' or 'Explore'). Do quick 1–2 file lookups inline; spawn subagents for independent parallel work or broad codebase sweeps. Brief each subagent with goal, ruled-out paths, and target files; for reviews share the code without biasing with your conclusion; wait for results instead of duplicating their work.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1101,7 +1148,7 @@ impl AgentRuntime {
         chat.extend(c.history.clone());
         let budget = self.run_budget();
         let window = self.context_window(&provider_candidates);
-        let tools_tokens = continuous::estimate_tools_tokens(&tools);
+        let mut tools_tokens = continuous::estimate_tools_tokens(&tools);
         let mut recent_sigs = std::collections::VecDeque::with_capacity(8);
         let mut total_usage = c.usage;
         let steps = zcode_tools::diff_edit::StepStore::new(
@@ -1979,9 +2026,89 @@ impl AgentRuntime {
                             }
                         }
 
-                        // 4. Route MCP / Subagents / Local Built-in tools
+                        // 4. Route MCP / ToolSearch / Subagents / Local Built-in tools
                         if let Some(err_exec) = checkpoint_tool_err {
                             err_exec
+                        } else if tc.name == "tool_search" {
+                            let query = parsed_args
+                                .get("query")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            let max_results = parsed_args
+                                .get("max_results")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(6)
+                                .clamp(1, 16) as usize;
+                            let mut matched: Vec<ToolDefinition> = Vec::new();
+                            if let Some(rest) = query.strip_prefix("select:") {
+                                for raw_name in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                    if let Some(def) = deferred_mcp_map.get(raw_name) {
+                                        matched.push(def.clone());
+                                    }
+                                }
+                            } else {
+                                let terms: Vec<String> = query
+                                    .split_whitespace()
+                                    .map(|s| s.to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                let mut scored: Vec<(usize, &ToolDefinition)> = deferred_mcp_map
+                                    .values()
+                                    .filter_map(|def| {
+                                        let hay = format!(
+                                            "{} {}",
+                                            def.name.to_ascii_lowercase(),
+                                            def.description.to_ascii_lowercase()
+                                        );
+                                        let score = if terms.is_empty() {
+                                            1
+                                        } else {
+                                            terms.iter().filter(|t| hay.contains(t.as_str())).count()
+                                        };
+                                        (score > 0).then_some((score, def))
+                                    })
+                                    .collect();
+                                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+                                matched.extend(
+                                    scored.into_iter().take(max_results).map(|(_, d)| d.clone()),
+                                );
+                            }
+                            let mut out_lines = Vec::new();
+                            for def in &matched {
+                                if loaded_mcp_tools.insert(def.name.clone()) {
+                                    tools.push(def.clone());
+                                }
+                                let encoded = json!({
+                                    "name": def.name,
+                                    "description": def.description,
+                                    "parameters": def.parameters,
+                                });
+                                out_lines.push(format!("<function>{encoded}</function>"));
+                            }
+                            tools_tokens = continuous::estimate_tools_tokens(&tools);
+                            if out_lines.is_empty() {
+                                ToolExecution {
+                                    ok: true,
+                                    output: format!(
+                                        "No deferred MCP tools matched '{query}'. Available: {}",
+                                        deferred_mcp_map
+                                            .keys()
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                }
+                            } else {
+                                ToolExecution {
+                                    ok: true,
+                                    output: format!(
+                                        "Loaded {} MCP tool(s) into this session:\n<functions>\n{}\n</functions>",
+                                        out_lines.len(),
+                                        out_lines.join("\n")
+                                    ),
+                                }
+                            }
                         } else if tc.name.starts_with("mcp__") {
                             match self.mcp.call_tool(&tc.name, parsed_args.clone()).await {
                                 Ok(res) => {
