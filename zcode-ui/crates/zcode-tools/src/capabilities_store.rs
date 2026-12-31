@@ -164,7 +164,10 @@ impl CapabilitiesStore {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
-        let global = home.as_ref().map(|h| h.join(".zcode"));
+        let global = std::env::var_os("ZCODE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".zcode")));
         let mut store = Self::new(workspace_root, global);
         if let Some(h) = home {
             // Ascending priority: Claude (4th) -> Agents (3rd) -> ZCode global (2nd) -> Workspace (1st)

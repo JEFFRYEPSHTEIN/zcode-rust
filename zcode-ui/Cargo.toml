@@ -14,6 +14,7 @@ members = [
     "crates/zcode-tools",
     "crates/zcode-runtime",
     "crates/zcode-desktop",
+    "crates/zcode-setup",
 ]
 default-members = [
     ".",

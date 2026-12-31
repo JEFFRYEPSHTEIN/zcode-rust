@@ -152,6 +152,11 @@ impl McpStore {
     }
 
     pub fn default_user_store() -> Result<Self, String> {
+        if let Some(zcode_home) = std::env::var_os("ZCODE_HOME").filter(|v| !v.is_empty()) {
+            return Ok(Self {
+                path: PathBuf::from(zcode_home).join("mcp.json"),
+            });
+        }
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)

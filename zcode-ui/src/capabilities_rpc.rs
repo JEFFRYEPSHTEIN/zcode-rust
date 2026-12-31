@@ -352,6 +352,9 @@ fn resolve_workspace_path(arg0: &Value, default_workspace: &Path) -> PathBuf {
 }
 
 fn global_zcode_dir() -> PathBuf {
+    if let Some(zcode_home) = std::env::var_os("ZCODE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(zcode_home);
+    }
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)

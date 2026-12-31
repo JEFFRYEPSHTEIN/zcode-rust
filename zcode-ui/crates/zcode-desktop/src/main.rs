@@ -93,6 +93,15 @@ fn spawn_backend(root: PathBuf, port: u16) -> io::Result<SocketAddr> {
 fn main() -> io::Result<()> {
     let headless = env::args().any(|a| a == "--headless" || a == "--server");
     let root = resolve_root()?;
+    // If ZCode was installed into a dedicated folder containing `.zcode/`, bind
+    // global skills/commands/MCP/memory to that folder automatically.
+    if env::var_os("ZCODE_HOME").is_none() {
+        let local_zcode = root.join(".zcode");
+        if local_zcode.is_dir() {
+            // SAFETY: invoked at process startup before spawning any worker threads.
+            unsafe { env::set_var("ZCODE_HOME", &local_zcode) };
+        }
+    }
     let state_dir = resolve_state_dir(&root);
     let port = env::var("ZCODE_UI_PORT")
         .ok()
