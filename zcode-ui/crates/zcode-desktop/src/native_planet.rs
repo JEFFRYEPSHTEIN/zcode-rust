@@ -643,7 +643,7 @@ pub fn run_native_window(url: &str, state_dir: &Path) -> io::Result<()> {
                         glass_stage_rect,
                         backdrop_host.hwnd(),
                         &log_path,
-                        true,
+                        !is_glass,
                     );
                 }
                 PlanetIpcCommand::NewTab { tab_id, url } => {

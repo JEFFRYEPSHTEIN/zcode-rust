@@ -44,10 +44,21 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ContentPart {
+    Text(String),
+    ImageBase64 {
+        media_type: String,
+        data: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default)]
@@ -61,6 +72,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            parts: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
@@ -71,6 +83,18 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        }
+    }
+
+    pub fn user_with_parts(content: impl Into<String>, parts: Vec<ContentPart>) -> Self {
+        Self {
+            role: ChatRole::User,
+            content: content.into(),
+            parts,
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
@@ -81,6 +105,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            parts: Vec::new(),
             tool_calls,
             tool_call_id: None,
             tool_name: None,
@@ -95,11 +120,86 @@ impl ChatMessage {
         Self {
             role: ChatRole::Tool,
             content: output.into(),
+            parts: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             tool_name: Some(tool_name.into()),
         }
     }
+}
+
+pub fn serialize_openai_user_content(m: &ChatMessage, model: &str) -> Value {
+    let has_images = m
+        .parts
+        .iter()
+        .any(|p| matches!(p, ContentPart::ImageBase64 { .. }));
+    if !has_images {
+        return Value::String(m.content.clone());
+    }
+    let model_lc = model.to_ascii_lowercase();
+    if model_lc.contains("deepseek-reasoner") || model_lc.contains("deepseek-r1") {
+        let mut fallback = m.content.clone();
+        for p in &m.parts {
+            if let ContentPart::ImageBase64 { media_type, .. } = p {
+                fallback.push_str(&format!(
+                    "\n[Вложено изображение ({media_type}), модель не поддерживает vision]"
+                ));
+            }
+        }
+        return Value::String(fallback);
+    }
+    let mut blocks = Vec::new();
+    if !m.content.is_empty() {
+        blocks.push(json!({ "type": "text", "text": m.content }));
+    }
+    for p in &m.parts {
+        match p {
+            ContentPart::Text(t) if !t.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": t }));
+            }
+            ContentPart::ImageBase64 { media_type, data } => {
+                blocks.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{media_type};base64,{data}") }
+                }));
+            }
+            _ => {}
+        }
+    }
+    Value::Array(blocks)
+}
+
+pub fn serialize_anthropic_user_content(m: &ChatMessage) -> Value {
+    let has_images = m
+        .parts
+        .iter()
+        .any(|p| matches!(p, ContentPart::ImageBase64 { .. }));
+    if !has_images {
+        return Value::String(m.content.clone());
+    }
+    let mut blocks = Vec::new();
+    if !m.content.is_empty() {
+        blocks.push(json!({ "type": "text", "text": m.content }));
+    }
+    for p in &m.parts {
+        match p {
+            ContentPart::Text(t) if !t.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": t }));
+            }
+            ContentPart::ImageBase64 { media_type, data } => {
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data,
+                    }
+                }));
+            }
+            _ => {}
+        }
+    }
+    Value::Array(blocks)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1186,7 +1286,7 @@ impl LlmClient {
             .iter()
             .map(|m| match m.role {
                 ChatRole::System => json!({ "role": "system", "content": m.content }),
-                ChatRole::User => json!({ "role": "user", "content": m.content }),
+                ChatRole::User => json!({ "role": "user", "content": serialize_openai_user_content(m, model) }),
                 ChatRole::Assistant => {
                     if m.tool_calls.is_empty() {
                         json!({ "role": "assistant", "content": m.content })
@@ -1434,7 +1534,7 @@ impl LlmClient {
                             last["content"] = Value::String(merged);
                         }
                     } else {
-                        wire_messages.push(json!({ "role": "user", "content": m.content }));
+                        wire_messages.push(json!({ "role": "user", "content": serialize_anthropic_user_content(m) }));
                     }
                 }
                 ChatRole::Assistant => {
@@ -2484,5 +2584,39 @@ mod tests {
         assert_eq!(last_blocks[1]["tool_use_id"], "tc-2");
         assert_eq!(last_blocks[2]["type"], "text");
         assert_eq!(last_blocks[2]["text"], "Wrap up now");
+    }
+
+    #[test]
+    fn multimodal_user_content_serializes_for_openai_anthropic_and_reasoner() {
+        let msg = ChatMessage::user_with_parts(
+            "What is on this screen?",
+            vec![ContentPart::ImageBase64 {
+                media_type: "image/png".to_string(),
+                data: "iVBORw0KGgo=".to_string(),
+            }],
+        );
+
+        let openai = serialize_openai_user_content(&msg, "gpt-4o");
+        let arr = openai.as_array().expect("openai multimodal array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["type"], "text");
+        assert_eq!(arr[1]["type"], "image_url");
+        assert_eq!(
+            arr[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        let anthropic = serialize_anthropic_user_content(&msg);
+        let a_arr = anthropic.as_array().expect("anthropic multimodal array");
+        assert_eq!(a_arr.len(), 2);
+        assert_eq!(a_arr[1]["type"], "image");
+        assert_eq!(a_arr[1]["source"]["media_type"], "image/png");
+        assert_eq!(a_arr[1]["source"]["data"], "iVBORw0KGgo=");
+
+        let reasoner = serialize_openai_user_content(&msg, "deepseek-reasoner");
+        assert!(reasoner.as_str().unwrap_or("").contains("не поддерживает vision"));
+
+        let plain = ChatMessage::user("hello");
+        assert_eq!(serialize_openai_user_content(&plain, "gpt-4o"), "hello");
     }
 }

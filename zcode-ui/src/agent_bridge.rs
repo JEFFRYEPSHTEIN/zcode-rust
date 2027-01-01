@@ -1,6 +1,7 @@
 //! Bridges `@zcode/web` Protocol V4 (`zcode-agent` channel) to `zcode_runtime::AgentRuntime`
 //! and `zcode_core::Store`.
 
+mod attachments;
 mod followups;
 mod subagents;
 
@@ -950,11 +951,14 @@ impl AgentBridge {
                 let sid = session_id_opt
                     .clone()
                     .ok_or_else(|| "sendText requires envelope.sessionId".to_string())?;
-                let text = payload
+                let raw_text = payload
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
+                let (merged_text, _img_parts) =
+                    attachments::format_attachments_for_prompt(raw_text, payload.get("attachments"));
+                let text = merged_text.trim();
                 if text.is_empty() {
                     return Ok((
                         json!({

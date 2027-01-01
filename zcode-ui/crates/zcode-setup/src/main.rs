@@ -262,7 +262,21 @@ mod win_setup {
     pub fn default_install_dir() -> PathBuf {
         known_folder(&FOLDERID_LocalAppData)
             .unwrap_or_else(|_| PathBuf::from(r"C:\"))
+            .join("Programs")
             .join("ZCode")
+    }
+
+    pub fn normalize_install_dir(raw: &Path) -> PathBuf {
+        // Protect against installing directly into a drive root (e.g. D:\ or C:\)
+        let is_root = raw.parent().is_none()
+            || raw
+                .components()
+                .all(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir));
+        if is_root {
+            raw.join("ZCode")
+        } else {
+            raw.to_path_buf()
+        }
     }
 
     fn save_shortcut(exe: &Path, lnk_path: &Path) -> io::Result<()> {
@@ -282,7 +296,7 @@ mod win_setup {
                     shell.SetWorkingDirectory(&HSTRING::from(parent))?;
                 }
                 shell.SetIconLocation(&target, 0)?;
-                shell.SetDescription(&HSTRING::from("ZCode Desktop (Rust)"))?;
+                shell.SetDescription(&HSTRING::from("ZCode Desktop"))?;
                 shell
                     .cast::<IPersistFile>()?
                     .Save(&HSTRING::from(lnk_path), true)
@@ -339,7 +353,7 @@ mod win_setup {
                 | FOS_NOCHANGEDIR;
             dialog.SetOptions(flags).ok()?;
             dialog
-                .SetTitle(&HSTRING::from("Выберите папку для установки ZCode"))
+                .SetTitle(&HSTRING::from("Выберите папку для установки ZCode Desktop"))
                 .ok()?;
             if let Err(err) = dialog.Show(Some(HWND(owner.hwnd() as _))) {
                 if err.code() == ERROR_CANCELLED.to_hresult() {
@@ -487,7 +501,7 @@ mod win_setup {
                         } => {
                             let bg_proxy = proxy.clone();
                             std::thread::spawn(move || {
-                                let target = PathBuf::from(dir.trim());
+                                let target = normalize_install_dir(Path::new(dir.trim()));
                                 let _ = bg_proxy.send_event(SetupEvent::Progress(
                                     3,
                                     "Подготовка папки установки...".into(),
@@ -554,8 +568,54 @@ mod win_setup {
     }
 }
 
+fn pack_default_release() -> io::Result<usize> {
+    let cwd = env::current_dir()?;
+    let exe_src = if cwd.join("target").join("release").join("zcode-desktop.exe").exists() {
+        cwd.join("target").join("release").join("zcode-desktop.exe")
+    } else {
+        cwd.parent().unwrap_or(&cwd).join("ZCode.exe")
+    };
+    let dist_src = cwd
+        .join(".zcode-src")
+        .join("packages")
+        .join("web")
+        .join("dist");
+    let stage = env::temp_dir().join(format!("zcode-setup-stage-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(stage.join("zcode-ui").join(".zcode-src").join("packages").join("web"))?;
+    fs::copy(&exe_src, stage.join("ZCode.exe"))?;
+    copy_dir_clean(&dist_src, &stage.join("zcode-ui").join(".zcode-src").join("packages").join("web").join("dist"))?;
+    let out_zpak = cwd.join("crates").join("zcode-setup").join("payload.zpak");
+    let count = pack_zpak(&stage, &out_zpak)?;
+    let _ = fs::remove_dir_all(&stage);
+    Ok(count)
+}
+
+fn copy_dir_clean(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_clean(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
+    if args.len() == 2 && args[1] == "--pack" {
+        let count = pack_default_release()?;
+        println!("Packed {count} files into crates/zcode-setup/payload.zpak");
+        return Ok(());
+    }
     if args.len() == 4 && args[1] == "--pack" {
         let count = pack_zpak(Path::new(&args[2]), Path::new(&args[3]))?;
         println!("Packed {count} files into {}", args[3]);
@@ -563,9 +623,20 @@ fn main() -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if args.len() >= 3 && args[1] == "--silent" {
+        if args.iter().any(|a| a == "--silent") {
             let no_shortcuts = args.iter().any(|a| a == "--no-shortcuts");
-            win_setup::install_headless(Path::new(&args[2]), !no_shortcuts, false)?;
+            let dir_arg = args
+                .windows(2)
+                .find(|w| w[0] == "--dir")
+                .map(|w| PathBuf::from(&w[1]))
+                .or_else(|| {
+                    args.windows(2)
+                        .find(|w| w[0] == "--silent" && !w[1].starts_with("--"))
+                        .map(|w| PathBuf::from(&w[1]))
+                })
+                .unwrap_or_else(win_setup::default_install_dir);
+            let target = win_setup::normalize_install_dir(&dir_arg);
+            win_setup::install_headless(&target, !no_shortcuts, !no_shortcuts)?;
             return Ok(());
         }
         return win_setup::run_gui();

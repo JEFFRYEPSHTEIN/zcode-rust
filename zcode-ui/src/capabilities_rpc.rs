@@ -191,7 +191,7 @@ impl TerminalManager {
                     if n == 0 {
                         break;
                     }
-                    let mut text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let mut text = decode_terminal_bytes(&buf[..n]);
                     if use_crlf_norm {
                         text = normalize_lf_to_crlf(&text);
                     }
@@ -220,7 +220,7 @@ impl TerminalManager {
                     if n == 0 {
                         break;
                     }
-                    let mut text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let mut text = decode_terminal_bytes(&buf[..n]);
                     if use_crlf_norm {
                         text = normalize_lf_to_crlf(&text);
                     }
@@ -312,8 +312,65 @@ fn build_shell_command(cwd: &Path) -> (Command, String, bool) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let shell_bin = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
     let mut cmd = Command::new(&shell_bin);
-    cmd.current_dir(cwd).creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["/K", "chcp 65001 >nul"])
+        .current_dir(cwd)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .creation_flags(CREATE_NO_WINDOW);
     (cmd, shell_bin, true)
+}
+
+fn decode_terminal_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        const CP866_HIGH: [char; 128] = [
+            'А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П',
+            'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ъ', 'Ы', 'Ь', 'Э', 'Ю', 'Я',
+            'а', 'б', 'в', 'г', 'д', 'е', 'ж', 'з', 'и', 'й', 'к', 'л', 'м', 'н', 'о', 'п',
+            '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+            '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+            '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+            'р', 'с', 'т', 'у', 'ф', 'х', 'ц', 'ч', 'ш', 'щ', 'ъ', 'ы', 'ь', 'э', 'ю', 'я',
+            'Ё', 'ё', 'Є', 'є', 'Ї', 'ї', 'Ў', 'ў', '°', '∙', '·', '√', '№', '¤', '■', '\u{00A0}',
+        ];
+        let mut out = String::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                out.push(b as char);
+                i += 1;
+            } else {
+                let rem = &bytes[i..];
+                let seq_len = if b & 0xE0 == 0xC0 {
+                    2
+                } else if b & 0xF0 == 0xE0 {
+                    3
+                } else if b & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    0
+                };
+                if seq_len > 0 && rem.len() >= seq_len {
+                    if let Ok(ch_str) = std::str::from_utf8(&rem[..seq_len]) {
+                        out.push_str(ch_str);
+                        i += seq_len;
+                        continue;
+                    }
+                }
+                out.push(CP866_HIGH[(b - 0x80) as usize]);
+                i += 1;
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 pub(crate) struct FileWatcherRegistry {

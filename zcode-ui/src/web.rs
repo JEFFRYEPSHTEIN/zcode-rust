@@ -870,6 +870,13 @@ async fn handle_rpc(
                 bodies.push(encode_reply_ok(id, &data));
                 return Some(bodies);
             }
+            if channel == "file" {
+                match crate::file_rpc::handle_file_rpc(method, &arg, &state.workspace) {
+                    Ok(data) => bodies.push(encode_reply_ok(id, &data)),
+                    Err(message) => bodies.push(encode_reply_err(id, &message)),
+                }
+                return Some(bodies);
+            }
             if channel == "file-watcher" {
                 let data = state.file_watchers.dispatch(method);
                 bodies.push(encode_reply_ok(id, &data));

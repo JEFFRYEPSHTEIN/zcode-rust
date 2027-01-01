@@ -4,6 +4,7 @@ pub mod agent_bridge;
 mod api_browser;
 mod capabilities_rpc;
 pub mod app;
+mod file_rpc;
 mod files;
 mod git_rpc;
 mod mcp_rpc;
